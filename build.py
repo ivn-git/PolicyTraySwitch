@@ -29,7 +29,7 @@ LOG_LEVEL_DEF = "INFO"
 LOG_FILE = f"{APP_NAME}.log"
 LOG_FILE_MAX_BYTES = 1 * 1024 * 1024
 LOG_BACKUP_COUNT = 1
-LOG_FORMAT = '%(space)s%(asctime)s %(levelname)s %(name)s: %(message)s'
+LOG_FORMAT = '%(space)s%(asctime)s %(levelname)s %(name)s(%(funcName)s): %(message)s'
 LOG_NOISY_LIBRARES = ['PIL', 'urllib3', 'pystray', 'requests']
 
 # ==================== НАСТРОЙКИ СБОРКИ ====================
