@@ -5,76 +5,188 @@ on:
     tags:
       - 'v*'
 
+permissions:
+  contents: read
+
 jobs:
-  build:
+  codeql:
+    name: CodeQL analysis
     runs-on: windows-latest
     permissions:
-      contents: write
+      contents: read
       security-events: write
-      actions: read 
-
+      actions: read
     steps:
-    # 1. Скачиваем ваш код на виртуальную машину
-    - name: Checkout repository
-      uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-    # 2. Инициализация сканера CodeQL перед сборкой
-    - name: Initialize CodeQL
-      uses: github/codeql-action/init@v4
-      with:
-        languages: 'python'
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@v4
+        with:
+          languages: 'python'
 
-    # 3. Настройка Python
-    - name: Set up Python
-      uses: actions/setup-python@v5
-      with:
-        python-version: '3.13'
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+          architecture: x64
 
-    # 4. Установка Inno Setup через winget
-    - name: Install Inno Setup
-      run: |
-        winget install --id JRSoftware.InnoSetup --silent --accept-source-agreements --accept-package-agreements
+      - name: Perform CodeQL analysis
+        uses: github/codeql-action/analyze@v4
+        with:
+          category: '/language:python'
 
-    # 5. Системная регистрация pywin32
-    - name: Install and Register pywin32 System Components
-      run: |
-        python -m pip install pywin32
-        $python_dir = (Get-Command python).Source | Split-Path
-        python "$python_dir\Scripts\pywin32_postinstall.py" -install
+  build:
+    name: Build ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: windows-latest
+            machine: '8664'
+          - arch: arm64
+            runner: windows-11-arm
+            machine: 'AA64'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-    # 6. Выполнение анализа безопасности (сканирование кода)
-    - name: Perform CodeQL Analysis
-      uses: github/codeql-action/analyze@v4
-      with:
-        category: "/language:python"
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+          architecture: ${{ matrix.arch }}
 
-    # 7. Запуск скрипта сборки build.py
-    - name: Run local build script
-      env:
-        PYTHONUTF8: 1
-      run: python build.py
-    # 7.5. ДОБАВЛЕНО: Упаковка портативной версии в ZIP-архив
-    # Используем встроенный PowerShell на Windows-сервере
-    - name: Archive Portable Version
-      run: |
-        Compress-Archive -Path dist/PolicyTraySwitch -DestinationPath Output/PolicyTraySwitch_Portable.zip
+      - name: Check Python architecture
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+        run: |
+          python -c "import os, platform, sys; actual = platform.machine().lower(); expected = {'x64': 'amd64', 'arm64': 'arm64'}[os.environ['EXPECTED_ARCH']]; print(sys.version, actual); sys.exit(actual != expected)"
+          if ($LASTEXITCODE -ne 0) { throw 'Unexpected Python architecture' }
 
-    # 8. Создаем релиз на GitHub
-    - name: Create GitHub Release
-      uses: softprops/action-gh-release@v2
-      with:
-        files: |
-          Output/PolicyTraySwitch_Portable.zip
-          Output/PolicyTraySwitch_Setup.exe       
-        generate_release_notes: true
-        body: |
-          ### 📦 Доступные сборки
+      # Inno Setup is preinstalled on the GitHub-hosted Windows images.
+      - name: Check Inno Setup
+        run: |
+          python -c "import build, sys; path = build.find_inno_setup_compiler(); print('Inno Setup:', path); sys.exit(0 if path else 1)"
+          if ($LASTEXITCODE -ne 0) { throw 'Inno Setup compiler not found' }
 
-          | Файл | Описание |
-          | --- | --- |
-          | 💿 [**PolicyTraySwitch_Setup.exe**](https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}/PolicyTraySwitch_Setup.exe) | Установщик для Windows |
-          | 🗜️ [**PolicyTraySwitch_Portable.zip**](https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}/PolicyTraySwitch_Portable.zip) | Портативная версия (не требует установки) |
+      - name: Install and register pywin32
+        run: |
+          python -m pip install pywin32
+          if ($LASTEXITCODE -ne 0) { throw 'pywin32 installation failed' }
+          $pythonDir = Split-Path (Get-Command python).Source
+          python "$pythonDir\Scripts\pywin32_postinstall.py" -install
+          if ($LASTEXITCODE -ne 0) { throw 'pywin32 registration failed' }
 
-          ---
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      # build.py uses the same .iss file for both builds. Adjust only the
+      # runner's checkout so the ARM64 installer refuses x64 machines.
+      - name: Configure ARM64 installer
+        if: matrix.arch == 'arm64'
+        shell: pwsh
+        run: |
+          $path = 'PolicyTraySwitch.iss'
+          $content = Get-Content $path -Raw
+          foreach ($directive in @('ArchitecturesAllowed', 'ArchitecturesInstallIn64BitMode')) {
+            $pattern = "(?m)^$directive=x64compatible[ \t]*\r?$"
+            if ([regex]::Matches($content, $pattern).Count -ne 1) {
+              throw "Expected exactly one $directive=x64compatible directive"
+            }
+            $content = [regex]::Replace($content, $pattern, "$directive=arm64")
+          }
+          Set-Content -Path $path -Value $content -Encoding utf8 -NoNewline
+
+      - name: Build application and installer
+        env:
+          PYTHONUTF8: 1
+        run: |
+          python build.py
+          if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
+          if (-not (Test-Path 'dist/PolicyTraySwitch/PolicyTraySwitch.exe')) { throw 'Application EXE not found' }
+          if (-not (Test-Path 'Output/PolicyTraySwitch_Setup.exe')) { throw 'Installer not found' }
+
+      # Check the PE header rather than relying only on the runner label.
+      - name: Verify executable architecture
+        env:
+          EXPECTED_MACHINE: ${{ matrix.machine }}
+        run: |
+          $path = 'dist/PolicyTraySwitch/PolicyTraySwitch.exe'
+          $stream = [System.IO.File]::OpenRead($path)
+          try {
+            $reader = [System.IO.BinaryReader]::new($stream)
+            if ($reader.ReadUInt16() -ne 0x5A4D) { throw 'Invalid DOS header' }
+            $stream.Position = 0x3c
+            $peOffset = $reader.ReadInt32()
+            $stream.Position = $peOffset
+            if ($reader.ReadUInt32() -ne 0x00004550) { throw 'Invalid PE header' }
+            $machine = '{0:X4}' -f $reader.ReadUInt16()
+            Write-Host "EXE machine: $machine (expected $env:EXPECTED_MACHINE)"
+            if ($machine -ne $env:EXPECTED_MACHINE) { throw 'Unexpected EXE architecture' }
+          } finally {
+            $stream.Dispose()
+          }
+
+      - name: Prepare release files
+        env:
+          BUILD_ARCH: ${{ matrix.arch }}
+        run: |
+          $setup = "Output/PolicyTraySwitch_Setup_$env:BUILD_ARCH.exe"
+          $portable = "Output/PolicyTraySwitch_Portable_$env:BUILD_ARCH.zip"
+          Move-Item 'Output/PolicyTraySwitch_Setup.exe' $setup
+          Compress-Archive -Path 'dist/PolicyTraySwitch' -DestinationPath $portable
+          if (-not (Test-Path $setup) -or -not (Test-Path $portable)) { throw 'Release files not found' }
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-${{ matrix.arch }}
+          path: |
+            Output/PolicyTraySwitch_Setup_${{ matrix.arch }}.exe
+            Output/PolicyTraySwitch_Portable_${{ matrix.arch }}.zip
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    needs: [codeql, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: windows-*
+          path: release
+          merge-multiple: true
+
+      - name: Verify all release files
+        shell: pwsh
+        run: |
+          foreach ($arch in @('x64', 'arm64')) {
+            foreach ($file in @("PolicyTraySwitch_Setup_$arch.exe", "PolicyTraySwitch_Portable_$arch.zip")) {
+              if (-not (Test-Path (Join-Path 'release' $file))) { throw "Missing release file: $file" }
+            }
+          }
+
+      - name: Create GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release/PolicyTraySwitch_Setup_x64.exe
+            release/PolicyTraySwitch_Portable_x64.zip
+            release/PolicyTraySwitch_Setup_arm64.exe
+            release/PolicyTraySwitch_Portable_arm64.zip
+          fail_on_unmatched_files: true
+          generate_release_notes: true
+          body: |
+            ### 📦 Доступные сборки
+
+            | Файл | Описание |
+            | --- | --- |
+            | [PolicyTraySwitch_Setup_x64.exe](https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}/PolicyTraySwitch_Setup_x64.exe) | Установщик для Windows x64 (Intel/AMD) |
+            | [PolicyTraySwitch_Portable_x64.zip](https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}/PolicyTraySwitch_Portable_x64.zip) | Портативная версия для Windows x64 |
+            | [PolicyTraySwitch_Setup_arm64.exe](https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}/PolicyTraySwitch_Setup_arm64.exe) | Установщик для Windows ARM64 |
+            | [PolicyTraySwitch_Portable_arm64.zip](https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}/PolicyTraySwitch_Portable_arm64.zip) | Портативная версия для Windows ARM64 |
+
+            Windows 11 ARM64 также может запускать сборку x64 через эмуляцию.
