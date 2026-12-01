@@ -13,6 +13,7 @@ import queue
 import pystray
 from PIL import Image, ImageDraw
 import requests
+from keenetic_auth import KeeneticClient, AuthError, get_instance_registry_path
 
 import threading
 import time
@@ -31,6 +32,10 @@ class VPNTrayApp:
         self.config_file = config_file
         self.icon = None 
         self.config = self.load_config(config_file)
+        self._router_client = None
+        self._router_client_key = None
+        self._router_error = None
+        self._router_client_lock = threading.Lock()
        
         
         # Используем последний переключатель, или первый при первом запуске
@@ -82,7 +87,7 @@ class VPNTrayApp:
 
         # Проверка обязательных полей для Keenetic
         if not config.get("router_url"):
-            MB.error(APP_NAME_LONG, "router_url не указан в config.json!\n\nУкажите URL роутера типа http://192.168.1.1:81", 
+            MB.error(APP_NAME_LONG, "router_url не указан в config.json!\n\nУкажите URL роутера типа http://192.168.1.1", 
                      queue_obj=self.main_thread_action_queue)           
             self.main_thread_action_queue.put(("EXIT", 1))
             return {}
@@ -246,15 +251,24 @@ class VPNTrayApp:
             self.enable_autorun()
 ##################################### ФУНКЦИИ УПРАВЛЕНИЯ РОУТЕРОМ ############################################
 
+    def router_client(self):
+        key = (self.config['router_url'], self.config.get('router_username', ''))
+        with self._router_client_lock:
+            if self._router_client is None or self._router_client_key != key:
+                self._router_client = KeeneticClient(*key, logger=log, registry_path=get_instance_registry_path())
+                self._router_client_key = key
+            return self._router_client
+
     def request_to_router(self, url, retry_count=3):
         for attempt in range(1, retry_count + 1):
             try:
-                response = requests.get(url, timeout=5)
+                response = self.router_client().request("GET", url[len(self.config["router_url"].rstrip("/")):], timeout=5)
 
                 if response.status_code != 200:
                     log.error(f"Ошибка получения статуса запроса {url}: HTTP {response.status_code}")
                     return None, response.status_code
                    
+                self._router_error = None
                 return response.json(), response.status_code
                 
             except requests.exceptions.Timeout as e:
@@ -270,7 +284,13 @@ class VPNTrayApp:
                     continue
                 return None, e
             except requests.exceptions.RequestException as e:
-                log.error(f"Ошибка получения состояния запроса {url}: {str(e)}")
+                if isinstance(e, AuthError):
+                    if self._router_error != str(e):
+                        log.error("Ошибка авторизации роутера: %s", e)
+                    self._router_error = str(e)
+                else:
+                    self._router_error = None
+                    log.error(f"Ошибка получения состояния запроса {url}: {str(e)}")
                 return None, e
             except ValueError as e:
                 log.error(f"Ошибка парсинга JSON запроса {url}: {str(e)}")
@@ -294,7 +314,8 @@ class VPNTrayApp:
                 self.current_state = "policy_unavailable"
                 self.on_lost_policy(switch_id)
             else:
-                log.error(f"Запрос политики {switch_id} вернул ошибку {str(err_msg)}")
+                if not isinstance(err_msg, AuthError):
+                    log.error(f"Запрос политики {switch_id} вернул ошибку {str(err_msg)}")
                 self.current_state = "unavailable"
             return None, err_msg
         # При успешном получении политики текущего переклюяателя сбрасываем флаг недоступности политики
@@ -321,7 +342,8 @@ class VPNTrayApp:
                     log.debug(f"📶 Link текущего интерфейса политики {switch_id} {self.current_interface_name} изменился на {self.current_interface_link}")
 
         if hosts is None:
-            log.error(f"Запрос списка хостов вернул ошибку {str(err_msg)}")
+            if not isinstance(err_msg, AuthError):
+                log.error(f"Запрос списка хостов вернул ошибку {str(err_msg)}")
             self.current_state = "unavailable"
             return None, err_msg
 
@@ -369,7 +391,7 @@ class VPNTrayApp:
             log.debug(f"🛠️ Отправка POST {url}")
             log.debug(f"📤 Payload: {json.dumps(payload, ensure_ascii=False)}")
 
-            response = requests.post(url, headers=headers, json=payload, timeout=5)
+            response = self.router_client().request("POST", "/rci/", headers=headers, json=payload, timeout=5)
 
             log.debug(f"📥 Ответ: HTTP {response.status_code}")
             log.debug(f"📄 Тело ответа: {response.text}")
@@ -420,7 +442,8 @@ class VPNTrayApp:
             current_state, err_msg = self.get_switch_state_from_router(switch_id)
             
             if current_state is None:
-                log.error(f"❌ Не удалось определить состояние роутера: {str(err_msg)}")
+                if not isinstance(err_msg, AuthError):
+                    log.error(f"❌ Не удалось определить состояние роутера: {str(err_msg)}")
                 self.current_state = "unknown"
                 return
             if self._current_state != current_state:
@@ -500,7 +523,8 @@ class VPNTrayApp:
                             self.update_icon_state()
                 else:
                     # Роутер или политика недоступна
-                    log.error(f"Ошибка: {str(msg)}")
+                    if not isinstance(msg, AuthError):
+                        log.error(f"Ошибка: {str(msg)}")
                     if self._current_state not in  ["unavailable", "policy_unavailable"]:
                         self.current_state = "policy_unavailable" if msg == 404 else "unavailable"
                         log.debug("Роутер или политика стала недоступна")
@@ -552,7 +576,7 @@ class VPNTrayApp:
 
         # 2. Формируем текст подсказки строго на основе входящего статуса (state)
         if state == "unavailable":
-            self.icon.title = "⚠️ Роутер недоступен"
+            self.icon.title = f"⚠️ {self._router_error}" if self._router_error else "⚠️ Роутер недоступен"
         elif state == "initializing":
             self.icon.title = "🔄 Инициализация..."           
         elif state == "policy_unavailable":
@@ -619,6 +643,9 @@ class VPNTrayApp:
             log.debug("Настройки были изменены, перезагружаем конфигурацию и обновляем интерфейс...")
             # После закрытия GUI перезагружаем конфиг
             self.config = self.load_config(self.config_file)
+            with self._router_client_lock:
+                self._router_client = None
+                self._router_client_key = None
 
             # Проверяем, что текущий переключатель еще существует
             switches_ids = [s["id"] for s in self.config.get("switches", [])]
@@ -749,7 +776,7 @@ class VPNTrayApp:
             log.info("-" * 50)
             if icon.HAS_NOTIFICATION:
                 icon.notify(title=f"{APP_NAME_LONG}", 
-                            message="------------------------\nПриложение запущено!\n\nИконка появилась в системном трее")              
+                            message="------------------------\nПриложение запущено!")              
 
         # Запускаем иконку (из основного потока)
         self.icon.run_detached(setup=notify_start)

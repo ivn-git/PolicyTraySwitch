@@ -13,6 +13,7 @@ from build import CONFIG_FILE, APP_NAME, APP_NAME_LONG, APP_ICON_DIR, APP_ICON, 
 
 import re
 import threading
+import queue
 import tkinter as tk
 from tkinter import ttk, messagebox
 
@@ -20,6 +21,8 @@ import copy
 from typing import Any
 
 import requests
+from keenetic_auth import (KeeneticClient, AuthError, normalize_url, uses_auth, save_password,
+                           get_application_hash, get_instance_registry_path)
 import wmi
 from PIL import Image, ImageTk 
 import winreg
@@ -180,6 +183,8 @@ class SettingsGUI:
             log.error("Load app Icon error: %s", e)
 
         self.is_request_fetching = False
+        self._router_client = None
+        self._router_client_key = None
  
         # Флаги для отслеживания несохраненных изменений
         self.has_unsaved_changes = {}     
@@ -187,6 +192,9 @@ class SettingsGUI:
         self.config_file = config_file
         self.switches: list[dict[str, Any]] = []      
         self.config = self.load_config()
+        self.router_username = self.config.get("router_username", "")
+        self._pending_password = None
+        self._pending_password_key = None
         
         # Синхронизируем статус автозагрузки в конфиге с реальным состоянием в реестре
         if self.config["autorun"]!= is_autorun_enabled():
@@ -234,7 +242,7 @@ class SettingsGUI:
 
             self.mark_changed()            
             return {
-                "router_url": f"http://{gateway}:81" if gateway else "http://192.168.1.1:81",
+                "router_url": f"http://{gateway}" if gateway else "http://192.168.1.1",
                 "device_mac": mac if mac else "00:11:22:33:44:55",
                 "last_switch": None,
                 "ip_check_interval": 60,
@@ -243,7 +251,7 @@ class SettingsGUI:
             }            
     
     def load_window_settings(self):
-        self.REG_PATH = rf"Software\{APP_NAME}\Instances\{get_application_hash()}"       
+        self.REG_PATH = get_instance_registry_path()       
         try:
             with winreg.OpenKey(winreg.HKEY_CURRENT_USER, self.REG_PATH) as key:
                 maximized, _ = winreg.QueryValueEx(key, "Maximized")
@@ -263,8 +271,10 @@ class SettingsGUI:
             self.mark_changed(value=False)
             self.root.conf_has_changes = True
             messagebox.showinfo("Успех", "Конфигурация сохранена успешно!")
+            return True
         except Exception as e:
             messagebox.showerror("Ошибка", f"Не удалось сохранить конфигурацию: {e}")
+            return False
     
     def setup_ui(self):
         """Создает интерфейс"""
@@ -338,40 +348,41 @@ class SettingsGUI:
                 _mark_invalid(self.router_url_entry, True)
                 return False
 
-            # Регулярное выражение для проверки IPv4 с портом
-            pattern = re.compile(
-                r'^(https?://)?'  # протокол
-                r'((25[0-5]|2[0-4]\d|[01]?\d\d?)\.){3}'  # первые три октета
-                r'(25[0-5]|2[0-4]\d|[01]?\d\d?)'  # последний октет
-                r'(:\d{1,5})?$',  # порт
-                re.IGNORECASE
-            )
-
-            if pattern.match(url):
-                _mark_invalid(self.router_url_entry, False)
-                self.mark_changed("router_url", widget_or_var=self.router_url_entry)
-                if self.has_unsaved_changes.get("router_url"):
-                    self.update_data_from_router()
-                return True
-            else:
+            try:
+                normalize_url(url)
+            except ValueError as exc:
                 _mark_invalid(self.router_url_entry, True)
-                messagebox.showerror(
-                    "Ошибка ввода",
-                    "Неверный формат адреса роутера.\n"
-                    "Ожидается: 192.168.1.1 или 192.168.1.1:8080\n"
-                    "Каждая часть IP-адреса должна быть от 0 до 255.\n"
-                    "Порт, если указан, должен быть от 1 до 65535.\n"
-                    f"Введено: {url}"
-                )
-                self.router_url_entry.focus_set()
+                messagebox.showerror("Ошибка ввода", str(exc))
                 return False
+            _mark_invalid(self.router_url_entry, False)
+            self.mark_changed("router_url", widget_or_var=self.router_url_entry)
+            return True
 
         # Router URL
         ttk.Label(frame, text="URL Роутера:", font=("Arial", 10)).grid(row=0, column=0, sticky=tk.W, padx=10, pady=10)
-        self.router_url_entry = ttk.Entry(frame, width=30)
-        self.router_url_entry.insert(0, self.config.get("router_url", "http://192.168.1.1:81"))
-        self.router_url_entry.grid(row=0, column=1, sticky=tk.W, padx=10, pady=10)
+        address_frame = ttk.Frame(frame)
+        address_frame.grid(row=0, column=1, sticky=tk.W, padx=10, pady=10)
+        self.router_url_var = tk.StringVar(value=self.config.get("router_url", "http://192.168.1.1"))
+        self.router_url_entry = ttk.Entry(address_frame, width=30, textvariable=self.router_url_var)
+        self.router_url_entry.pack(side=tk.LEFT)
         self.router_url_entry.bind("<FocusOut>", validate_router_url)
+        ToolTip(self.router_url_entry,
+                " Если порт не указан: требуется авторизация.  \n Если порт указан (в том числе :80 или :443): доступ к rci без авторизации. ")
+        self.auth_button = ttk.Button(address_frame, text="Авторизация", command=self.open_auth_dialog)
+
+        def address_changed(*_):
+            try:
+                show_auth = uses_auth(self.router_url_var.get())
+            except ValueError:
+                show_auth = False
+            if show_auth:
+                self.auth_button.pack(side=tk.LEFT, padx=(6, 0))
+            else:
+                self.auth_button.pack_forget()
+            self.mark_changed("router_url", widget_or_var=self.router_url_entry)
+
+        self.router_url_var.trace_add("write", address_changed)
+        address_changed()
 
 
         def validate_mac_address(event=None):
@@ -1052,8 +1063,39 @@ class SettingsGUI:
             return
         self.mark_changed("autorun", widget_or_var=self.autorun_var)
        
+    def _password_for(self, url, username):
+        """Несохранённый пароль относится только к указанному адресу и пользователю."""
+        try:
+            key = (normalize_url(url), username.strip())
+        except ValueError:
+            return None
+        return self._pending_password if key == self._pending_password_key else None
+
+    def open_auth_dialog(self):
+        url = self.router_url_entry.get().strip()
+        try:
+            if not uses_auth(url):
+                raise ValueError("Уберите порт из адреса для работы с авторизацией")
+        except ValueError as exc:
+            self.sb.set_error(str(exc))
+            return
+        AuthDialog(self, url)
+
     def on_save(self):
         """Обработчик нажатия кнопки Сохранить"""
+        try:
+            normalize_url(self.router_url_entry.get())
+            username = self.router_username.strip()
+            password = self._password_for(self.router_url_entry.get(), username)
+            if uses_auth(self.router_url_entry.get()) and self._pending_password and password is None:
+                raise ValueError("Пароль введён для другого адреса или имени. Откройте «Авторизация» и введите его заново.")
+            if password and uses_auth(self.router_url_entry.get()):
+                save_password(self.router_url_entry.get(), username, password, registry_path=self.REG_PATH)
+        except (ValueError, OSError) as exc:
+            log.error("Не удалось сохранить параметры авторизации: %s", exc)
+            messagebox.showerror("Ошибка сохранения пароля", str(exc))
+            return False
+        self.config["router_username"] = username
         # Обновляем конфиг из полей
         self.config["router_url"] = self.router_url_entry.get().strip()
         self.config["device_mac"] = self.device_mac_entry.get().strip()
@@ -1069,11 +1111,17 @@ class SettingsGUI:
                 "enabled": item.get("enabled", True) 
             } for item in self.switches
         ]
-        self.save_config()
+        if not self.save_config():
+            return False
+        self._pending_password = None
+        self._pending_password_key = None
+        self._router_client = None
+        self._router_client_key = None
         for item in self.switches:
             item.pop("new", None)
         self.refresh_switches_tab()
         self.mark_changed(value=False)
+        return True
     
     def on_closing(self):
         """Обработчик закрытия окна"""      
@@ -1085,7 +1133,8 @@ class SettingsGUI:
             if response is None:  # Cancel
                 return
             elif response:  # Yes
-                self.on_save()
+                if not self.on_save():
+                    return
 
         try:
             with winreg.CreateKey(winreg.HKEY_CURRENT_USER, self.REG_PATH) as key:
@@ -1099,41 +1148,24 @@ class SettingsGUI:
         except Exception:
             pass
         self.root.destroy()
-    def get_policy_and_interface_data(self, router_url):
-        """Получает данные политик и интерфейсов с роутера и возвращает их в виде словарей"""
-        url_policy=f"{router_url.strip().rstrip('/')}/rci/ip/policy"
-        url_interface=f"{router_url.strip().rstrip('/')}/rci/show/interface"
-        policy_json=None
-        interface_json=None
+    def get_policy_and_interface_data(self, client):
+        """Получает политики и интерфейсы, используя одну сессию роутера."""
         try:
-            response_policy = requests.get(url_policy, timeout=5)
-            
-            if response_policy.status_code != 200:
-                self.root.after(0, lambda rc=response_policy.status_code: (self.sb.set_error("Роутер недоступен, проверьте адрес и порт"), messagebox.showerror("Ошибка", f"Ошибка ответа роутера Policy: HTTP {rc}")))
-                policy_json=None
+            responses = [client.request("GET", path) for path in
+                         ("/rci/ip/policy", "/rci/show/interface")]
+            for response in responses:
+                response.raise_for_status()
+            return tuple(response.json() for response in responses)
+        except (requests.exceptions.RequestException, ValueError) as exc:
+            if isinstance(exc, AuthError):
+                message = str(exc)
+            elif isinstance(exc, (requests.exceptions.Timeout, requests.exceptions.ConnectionError)):
+                message = "Роутер недоступен: проверьте адрес и подключение"
             else:
-                policy_json = response_policy.json()
-
-            response_interface=requests.get(url_interface, timeout=5)
-            if response_interface.status_code != 200:
-                self.root.after(0, lambda rc=response_interface.status_code: (self.sb.set_error("Роутер недоступен, проверьте адрес и порт"), messagebox.showerror("Ошибка", f"Ошибка ответа роутера Interface: HTTP {rc}")))
-                interface_json=None
-            else:
-               interface_json=response_interface.json()
-        except requests.exceptions.Timeout as e:
-            self.root.after(0, lambda e=e: (self.sb.set_error("Роутер недоступен, проверьте адрес и порт"), messagebox.showerror("Ошибка", f"Таймаут подключения к роутеру: {e}")))
+                message = f"Ошибка ответа роутера: {exc}"
+            log.error("Настройки: %s", message)
+            self.root.after(0, lambda message=message: self.sb.set_error(message))
             return None, None
-        except requests.exceptions.ConnectionError as e:
-            self.root.after(0, lambda e=e: (self.sb.set_error("Роутер недоступен, проверьте адрес и порт"), messagebox.showerror("Ошибка", f"Ошибка подключения к роутеру: {e}")))
-            return None, None
-        except requests.exceptions.RequestException as e:
-            self.root.after(0, lambda e=e: (self.sb.set_error("Роутер недоступен, проверьте адрес и порт"), messagebox.showerror("Ошибка", f"Ошибка получения состояния: {str(e)}")))
-            return None, None
-        except ValueError as e:
-            self.root.after(0, lambda e=e: (self.sb.set_error("Роутер недоступен, проверьте адрес и порт"), messagebox.showerror("Ошибка", f"Ошибка парсинга JSON: {str(e)}")))
-            return None, None
-        
-        return policy_json, interface_json
 
 
     def update_data_from_router(self):
@@ -1142,12 +1174,26 @@ class SettingsGUI:
             return
         self.is_request_fetching = True
 
-        router_url = self.router_url_entry.get()
-        # policy_json, interface_json = self.get_policy_and_interface_data(router_url)
+        router_url = self.router_url_entry.get().strip()
+        username = self.router_username.strip()
+        password = self._password_for(router_url, username)
+        try:
+            key = (normalize_url(router_url), username, password)
+            if key != self._router_client_key:
+                self._router_client = KeeneticClient(router_url, username, password, logger=log, registry_path=self.REG_PATH)
+                self._router_client_key = key
+            client = self._router_client
+        except ValueError as exc:
+            self.is_request_fetching = False
+            self.root.after(0, lambda message=str(exc): self.sb.set_error(message))
+            return
         def process_received_data(policy_json, interface_json):
             if policy_json is None or interface_json is None:
                 return
-            self.sb.set_success("Роутер доступен, данные обновлены.")
+            if client.used_ndw2_fallback:
+                self.sb.set_success("Роутер доступен, данные обновлены (резервная авторизация NDW2).")
+            else:
+                self.sb.set_success("Роутер доступен, данные обновлены.")
             def get_policy_data(policyID, interface):
                 """Получение данных политики из роутера"""          
                 policy = policy_json[policyID]
@@ -1206,7 +1252,7 @@ class SettingsGUI:
             return
         def process_send_request():
             try:
-                policy_json, interface_json = self.get_policy_and_interface_data(router_url)
+                policy_json, interface_json = self.get_policy_and_interface_data(client)
                 self.root.after(0, lambda: process_received_data(policy_json, interface_json))
             finally:
                 self.is_request_fetching = False
@@ -1245,18 +1291,6 @@ def is_autorun_enabled():
     except Exception as e:
         log.debug("Ошибка", f"Не удалось проверить автозагрузку: {e}")
         return False
-def get_application_hash():
-    """Возвращает безопасную Base64-строку пути запуска программы."""
-    import base64
-    if getattr(sys, "frozen", False):
-        current_path = os.path.abspath(sys.executable)
-    else:
-        current_path = os.path.abspath(sys.argv[0])
-    normalized_path = current_path.lower()
-    path_bytes = normalized_path.encode("utf-8")
-    b64_bytes = base64.urlsafe_b64encode(path_bytes)
-    return b64_bytes.decode("utf-8").rstrip("=")
-
 class SB:
     """Класс-обертка над tk.Label для удобного управления статус-баром."""
     def __init__(self, label_widget: tk.Label):
@@ -1352,6 +1386,136 @@ class ToolTip:
         if self.tip_window:
             self.tip_window.destroy()
             self.tip_window = None
+
+class AuthDialog(tk.Toplevel):
+    """Проверяет и применяет данные, но не сохраняет их до сохранения настроек."""
+
+    def __init__(self, settings, url):
+        super().__init__(settings.root)
+        self.withdraw()
+        self.settings = settings
+        self.url = url
+        self.results = queue.Queue(maxsize=1)
+        self.checking = False
+        self.title("Авторизация роутера")
+        self.transient(settings.root)
+        self.resizable(False, False)
+        self.protocol("WM_DELETE_WINDOW", self.cancel)
+
+        frame = ttk.Frame(self, padding=12)
+        frame.pack(fill=tk.BOTH, expand=True)
+        ttk.Label(frame, text="Имя пользователя:").grid(row=0, column=0, sticky=tk.W, pady=4)
+        self.username_entry = ttk.Entry(frame, width=30)
+        self.username_entry.insert(0, settings.router_username)
+        self.username_entry.grid(row=0, column=1, sticky=tk.EW, pady=4)
+        ttk.Label(frame, text="Новый пароль:").grid(row=1, column=0, sticky=tk.W, pady=4)
+        self.password_entry = ttk.Entry(frame, width=30, show="•")
+        self.password_entry.grid(row=1, column=1, sticky=tk.EW, pady=4)
+        ttk.Label(frame, text="Пустое поле: использовать ранее введённый или сохранённый пароль.",
+                  wraplength=340).grid(row=2, column=0, columnspan=2, sticky=tk.W, pady=(4, 8))
+        ttk.Label(frame, text="«ОК» применяет ввод; сохранение — кнопкой «Сохранить» в настройках.",
+                  wraplength=340).grid(row=3, column=0, columnspan=2, sticky=tk.W, pady=(0, 8))
+        buttons = ttk.Frame(frame)
+        buttons.grid(row=4, column=0, columnspan=2, sticky=tk.E)
+        self.auth_button = ttk.Button(buttons, text="Авторизовать", command=self.authorize)
+        self.auth_button.pack(side=tk.LEFT, padx=(0, 8))
+        self.ok_button = ttk.Button(buttons, text="ОК", command=self.accept)
+        self.ok_button.pack(side=tk.LEFT, padx=(0, 8))
+        ttk.Button(buttons, text="Отменить", command=self.cancel).pack(side=tk.LEFT)
+
+        # Центрируем по окну настроек после расчёта размера содержимого.
+        settings.root.update_idletasks()
+        self.update_idletasks()
+        width, height = self.winfo_reqwidth(), self.winfo_reqheight()
+        x = settings.root.winfo_rootx() + (settings.root.winfo_width() - width) // 2
+        y = settings.root.winfo_rooty() + (settings.root.winfo_height() - height) // 2
+        # В Tk отрицательное смещение измеряется от правого/нижнего края экрана.
+        if x < 0:
+            x += width - self.winfo_screenwidth()
+        if y < 0:
+            y += height - self.winfo_screenheight()
+        self.geometry(f"{x:+d}{y:+d}")
+        self.deiconify()
+        self.grab_set()
+        self.username_entry.focus_set()
+
+    def cancel(self):
+        if self.checking:
+            self.settings.sb.set_custom("Проверка продолжается в фоне; результат отменён.")
+        else:
+            self.settings.sb.set_custom("Изменения авторизации отменены.")
+        self.destroy()
+
+    def accept(self):
+        username = self.username_entry.get().strip()
+        password = self.password_entry.get()
+        if password and not username:
+            self.settings.sb.set_error("Укажите имя пользователя для нового пароля")
+            return
+        if password:
+            self.settings._pending_password = password
+            self.settings._pending_password_key = (normalize_url(self.url), username)
+        elif self.settings._password_for(self.url, username) is None:
+            self.settings._pending_password = None
+            self.settings._pending_password_key = None
+        self.settings.router_username = username
+        self.settings.mark_changed("router_username", value=username != self.settings.config.get("router_username", ""))
+        self.settings.mark_changed("router_password", value=bool(self.settings._pending_password))
+        self.settings._router_client = None
+        self.settings._router_client_key = None
+        self.destroy()
+
+    def _set_checking(self, checking):
+        self.checking = checking
+        state = tk.DISABLED if checking else tk.NORMAL
+        for widget in (self.auth_button, self.ok_button, self.username_entry, self.password_entry):
+            widget.config(state=state)
+
+    def authorize(self):
+        username = self.username_entry.get().strip()
+        if not username:
+            self.settings.sb.set_error("Укажите имя пользователя роутера")
+            self.username_entry.focus_set()
+            return
+        password = self.password_entry.get() or self.settings._password_for(self.url, username)
+        self._set_checking(True)
+        self.settings.sb.set_loading("Проверка авторизации...")
+        threading.Thread(target=self._check_login, args=(username, password), daemon=True).start()
+        self.after(100, self._show_result)
+
+    def _check_login(self, username, password):
+        # Фоновый поток не обращается к виджетам Tkinter.
+        client = None
+        try:
+            client = KeeneticClient(self.url, username, password, logger=log,
+                                    registry_path=self.settings.REG_PATH)
+            method = client.authenticate()
+            self.results.put((True, method, client.used_ndw2_fallback))
+        except AuthError as exc:
+            self.results.put((False, str(exc), False))
+        except requests.exceptions.RequestException:
+            self.results.put((False, "Ошибка подключения к роутеру", False))
+        except Exception as exc:
+            self.results.put((False, f"Ошибка проверки авторизации: {type(exc).__name__}", False))
+        finally:
+            if client is not None:
+                client.session.close()
+
+    def _show_result(self):
+        try:
+            success, result, fallback = self.results.get_nowait()
+        except queue.Empty:
+            self.after(100, self._show_result)
+            return
+        self._set_checking(False)
+        if success and result == 'existing':
+            self.settings.sb.set_custom("Роутер доступен без входа: пароль не проверен.")
+        elif success:
+            suffix = " (резервный переход)" if fallback else ""
+            self.settings.sb.set_success(f"Авторизация {result} выполнена{suffix}.")
+        else:
+            log.error("Настройки: %s", result)
+            self.settings.sb.set_error(result)
 
 class MessageBox_Chkbox(tk.Toplevel):
 

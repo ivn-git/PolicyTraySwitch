@@ -3,3 +3,4 @@ WMI
 Pillow
 pystray
 pyinstaller
+argon2-cffi>=23.1
