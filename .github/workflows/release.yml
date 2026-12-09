@@ -106,6 +106,34 @@ jobs:
           if (-not (Test-Path 'dist/PolicyTraySwitch/PolicyTraySwitch.exe')) { throw 'Application EXE not found' }
           if (-not (Test-Path 'Output/PolicyTraySwitch_Setup.exe')) { throw 'Installer not found' }
 
+      - name: Verify release version
+        shell: pwsh
+        run: |
+          $version = $env:GITHUB_REF_NAME.Substring(1)
+          $parts = @($version.Split('.') | ForEach-Object { [int]$_ })
+          while ($parts.Count -lt 4) { $parts += 0 }
+          foreach ($path in @('dist/PolicyTraySwitch/PolicyTraySwitch.exe', 'Output/PolicyTraySwitch_Setup.exe')) {
+            $info = [System.Diagnostics.FileVersionInfo]::GetVersionInfo((Resolve-Path $path).Path)
+            $file = @($info.FileMajorPart, $info.FileMinorPart, $info.FileBuildPart, $info.FilePrivatePart)
+            $product = @($info.ProductMajorPart, $info.ProductMinorPart, $info.ProductBuildPart, $info.ProductPrivatePart)
+            Write-Host "$path - file: $($info.FileVersion), product: $($info.ProductVersion)"
+            if (($file -join '.') -ne ($parts -join '.') -or ($product -join '.') -ne ($parts -join '.')) {
+              throw "Incorrect version in $path; expected $version"
+            }
+          }
+          @'
+          import os
+          from PyInstaller.archive.readers import CArchiveReader
+          exe = 'dist/PolicyTraySwitch/PolicyTraySwitch.exe'
+          archive = CArchiveReader(exe).open_embedded_archive('PYZ.pyz')
+          code = archive.extract('_build_version')
+          version = os.environ['GITHUB_REF_NAME'][1:]
+          if code is None or code.co_consts != (version, None):
+              raise SystemExit('Frozen application version does not match the tag')
+          print(f'Frozen application version: {version}')
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { throw 'Frozen application version verification failed' }
+
       # Check the PE header rather than relying only on the runner label.
       - name: Verify executable architecture
         env:

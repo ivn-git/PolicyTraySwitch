@@ -5,11 +5,17 @@ import subprocess
 import importlib
 import site
 import sysconfig
+import tempfile
 
 APP_VERSION = '1.0.0'
+if getattr(sys, 'frozen', False):
+    # Модуль создаётся при сборке и включается в EXE.
+    from _build_version import APP_VERSION  # pyright: ignore[reportMissingImports]
+
 APP_NAME = 'PolicyTraySwitch'
 APP_NAME_SHORT = 'PTS'
-APP_NAME_LONG = f'Policy Tray Switch v{APP_VERSION}'
+APP_NAME_BASE = 'Policy Tray Switch'
+APP_NAME_LONG = f'{APP_NAME_BASE} v{APP_VERSION}'
 APP_DESCRIPTION = "Policy Tray Switch Application for Keenetic Router"
 
 APP_PUBLISHER = "IVN-git"
@@ -107,6 +113,14 @@ def check_and_install_dependencies():
 
     importlib.invalidate_caches()
 
+def normalize_version(value):
+    """Проверяет тег или аргумент версии, совместимый с метаданными Windows."""
+    match = re.fullmatch(r'[vV]?((?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2,3})', value)
+    if not match or any(int(part) > 65535 for part in match.group(1).split('.')):
+        raise ValueError('Версия должна иметь вид vX.Y.Z или vX.Y.Z.W; каждое число от 0 до 65535')
+    return match.group(1)
+
+
 def update_pyinstaller_version_file():
     """Синхронизирует данные из Python прямо в ваш файл версий info.txt"""
     if not os.path.exists(VERSION_FILE):
@@ -161,9 +175,22 @@ def sync_iss():
         print(f"[ INFO ] Блок #define в {ISS_FILE} пуст. Нечего обновлять.")
         return True
 
-    defines = [f'#define {name} "{globals().get(name, "")}"' for name in define_names]
+    values = dict(globals(), APP_NAME_LONG=APP_NAME_BASE)
+    defines = [f'#define {name} "{values.get(name, "")}"' for name in define_names]
     new_block = match.group(1) + '\n'.join(defines) + match.group(3)
     content = content.replace(match.group(0), new_block)
+
+    # Версия в ресурсах самого установщика, включая числовую FileVersion.
+    for name in ('VersionInfoVersion', 'VersionInfoTextVersion', 'VersionInfoProductTextVersion'):
+        directive = f'{name}={{#APP_VERSION}}'
+        pattern = rf'(?m)^{name}\s*=.*$'
+        if re.search(pattern, content):
+            content = re.sub(pattern, directive, content)
+        else:
+            content, count = re.subn(r'(?m)^(AppVersion\s*=.*)$', r'\1\n' + directive, content, count=1)
+            if count != 1:
+                print(f"Ошибка: директива AppVersion не найдена в {ISS_FILE}!")
+                return False
 
     with open(ISS_FILE, 'w', encoding='utf-8') as f:
         f.write(content)
@@ -228,6 +255,7 @@ def compile_inno_setup():
         print("\n[ SUCCESS ] Итоговый инсталлятор успешно собран!")
     except subprocess.CalledProcessError as e:
         print(f"\n[ ERROR ] Ошибка при компиляции Inno Setup: {e}")
+        sys.exit(1)
 
 # ==============================================================================
 # ГЛАВНЫЙ ПРОЦЕСС СБОРКИ
@@ -239,19 +267,20 @@ if __name__ == "__main__":
     if script_dir not in sys.path:
         sys.path.insert(0, script_dir)
 
-    # === АВТОМАТИЧЕСКАЯ СИНХРОНИЗАЦИЯ ВЕРСИИ ===
-    # 1. Проверяем, передан ли аргумент через консоль (например: python build.py 1.0.1)
-    if len(sys.argv) > 1:
-        APP_VERSION = sys.argv[1]
-        print(f"[ INFO ] Версия успешно перезаписана из аргументов командной строки: {APP_VERSION}")
-    
-    # 2. Если аргументов нет, но мы в GitHub Actions — берем версию из тега напрямую
-    elif os.environ.get('GITHUB_ACTIONS') == 'true':
-        github_ref = os.environ.get('GITHUB_REF_NAME', '')  # Содержит имя тега, например 'v1.0.1'
-        if github_ref:
-            # Отрезаем букву 'v' в начале, если она есть
-            APP_VERSION = github_ref.lstrip('vV')
-            print(f"[ INFO ] Версия успешно импортирована из тега GitHub: {APP_VERSION}")
+    # Аргумент имеет приоритет; в GitHub Actions версия берётся из тега.
+    if len(sys.argv) > 2:
+        sys.exit('Использование: python build.py [vX.Y.Z]')
+    version = sys.argv[1] if len(sys.argv) == 2 else APP_VERSION
+    if len(sys.argv) == 1 and os.environ.get('GITHUB_ACTIONS') == 'true':
+        if os.environ.get('GITHUB_REF_TYPE') != 'tag' or not os.environ.get('GITHUB_REF_NAME'):
+            sys.exit('Для сборки GitHub требуется тег версии')
+        version = os.environ['GITHUB_REF_NAME']
+    try:
+        APP_VERSION = normalize_version(version)
+    except ValueError as exc:
+        sys.exit(str(exc))
+    APP_NAME_LONG = f'{APP_NAME_BASE} v{APP_VERSION}'
+    print(f"[ INFO ] Версия сборки: {APP_VERSION}")
 
     print(f"=== НАЧАЛО АВТОМАТИЧЕСКОЙ СБОРКИ ПРОЕКТА (Версия: {APP_VERSION}) ===")
 
@@ -275,8 +304,19 @@ if __name__ == "__main__":
         print(f"Критическая ошибка: Файл конфигурации '{SPEC_FILE}' не найден!")
         sys.exit(1)
 
-    import PyInstaller.__main__
-    PyInstaller.__main__.run([SPEC_FILE, '--clean', '-y'])
+    # Модуль с версией включается в EXE; во время работы переменные CI не нужны.
+    with tempfile.TemporaryDirectory(prefix='pts-version-') as version_dir:
+        version_module = os.path.join(version_dir, '_build_version.py')
+        with open(version_module, 'w', encoding='utf-8') as f:
+            f.write(f'APP_VERSION = {APP_VERSION!r}\n')
+        sys.path.insert(0, version_dir)
+        importlib.invalidate_caches()
+        try:
+            import PyInstaller.__main__
+            PyInstaller.__main__.run([SPEC_FILE, '--clean', '-y'])
+        finally:
+            sys.path.remove(version_dir)
+            importlib.invalidate_caches()
     print("[ OK ] Компиляция PyInstaller успешно завершена.")
 
     # Шаг 4: Сборка инсталлятора
