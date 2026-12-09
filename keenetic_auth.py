@@ -4,6 +4,7 @@ import base64
 import ctypes
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import re
@@ -13,7 +14,7 @@ import time
 from urllib.parse import urlsplit, urlunsplit
 from functools import partial
 
-from build import APP_NAME
+from build import APP_NAME, APP_NAME_LONG
 
 import requests
 
@@ -48,7 +49,21 @@ def normalize_url(url):
             raise ValueError
         if port is not None and not 1 <= port <= 65535:
             raise ValueError
-    except ValueError:
+        host = p.hostname
+        try:
+            ipaddress.ip_address(host)
+        except ValueError:
+            # Numeric dotted addresses must be valid IPv4, not DNS names.
+            if re.fullmatch(r'[0-9.]+', host) or ':' in host:
+                raise ValueError
+            ascii_host = host.encode('idna').decode('ascii').rstrip('.')
+            labels = ascii_host.split('.')
+            if len(ascii_host) > 253 or any(
+                not re.fullmatch(r'[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?', label)
+                for label in labels
+            ):
+                raise ValueError
+    except (ValueError, UnicodeError):
         raise ValueError('Укажите адрес роутера: http://192.168.1.1 или http://192.168.1.1:81') from None
     return urlunsplit((p.scheme.lower(), p.netloc.lower(), '', '', ''))
 
@@ -113,6 +128,45 @@ def load_password(url, username, registry_path=None):
     return _dpapi(data, decrypt=True).decode('utf-8')
 
 
+
+def _token_name(url):
+    return "KeeneticToken_" + hashlib.sha256(normalize_url(url).encode('utf-8')).hexdigest()
+
+
+def validate_token(token):
+    # Header values must not contain whitespace or control characters.
+    if not token or len(token) > 4096 or not all(33 <= ord(c) <= 126 for c in token):
+        raise ValueError('Токен должен содержать только печатные символы ASCII без пробелов')
+    return token
+
+
+def mask_token(token):
+    if not token:
+        return 'Не сохранён'
+    if len(token) <= 6:
+        return '••••••'
+    return token[:3] + '...' + token[-3:]
+
+
+def save_token(url, token, registry_path=None):
+    import winreg
+    encrypted = _dpapi(validate_token(token).encode('ascii'))
+    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, registry_path or get_instance_registry_path()) as key:
+        winreg.SetValueEx(key, _token_name(url), 0, winreg.REG_BINARY, encrypted)
+
+
+def load_token(url, registry_path=None):
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, registry_path or get_instance_registry_path()) as key:
+            data, kind = winreg.QueryValueEx(key, _token_name(url))
+    except FileNotFoundError:
+        return None
+    if kind != winreg.REG_BINARY:
+        raise OSError('Неверный формат сохранённого токена')
+    return validate_token(_dpapi(data, decrypt=True).decode('ascii'))
+
+
 def _ndw4_endpoint(header):
     match = re.search(r'x-ndw4-interactive\b([^,]*)', header, re.I)
     if not match:
@@ -142,9 +196,15 @@ def _ndw4_data(response, phase):
 
 
 class KeeneticClient:
-    def __init__(self, url, username='', password=None, session=None, password_loader=None, logger=None, registry_path=None, auth_protocol='auto'):
+    def __init__(self, url, username='', password=None, session=None, password_loader=None, logger=None, registry_path=None, auth_protocol='auto', credential_type='password', token=None, token_loader=None):
         if auth_protocol not in ('auto', 'ndw2', 'ndw4'):
             raise ValueError('Неизвестный протокол авторизации')
+        if credential_type not in ('password', 'token'):
+            raise ValueError('Неизвестный метод авторизации')
+        self.credential_type = credential_type
+        self.token = token
+        self.token_loader = token_loader if token_loader is not None else partial(load_token, registry_path=registry_path)
+        self._token_capability_checked = False
         self.auth_protocol = auth_protocol
         self.url = normalize_url(url)
         self.auth_enabled = uses_auth(self.url)
@@ -153,6 +213,7 @@ class KeeneticClient:
         self.password_loader = password_loader if password_loader is not None else partial(load_password, registry_path=registry_path)
         self.logger = logger
         self.session = session or requests.Session()
+        self.session.headers['User-agent'] = APP_NAME_LONG
         self._authenticated = False
         self.auth_method = None
         self.used_ndw2_fallback = False
@@ -322,11 +383,74 @@ class KeeneticClient:
             self._last_error = str(exc)
             raise
 
+    def _token_value(self):
+        try:
+            token = self.token if self.token is not None else self.token_loader(self.url)
+            if token:
+                return validate_token(token)
+        except (OSError, UnicodeError, ValueError):
+            raise AuthError('Не удалось прочитать или проверить токен') from None
+        raise AuthError('Введите токен роутера в настройках')
+
+    def _check_token_capability(self):
+        if urlsplit(self.url).scheme != 'https':
+            raise AuthError('Авторизация по токену доступна только по HTTPS')
+        if self._token_capability_checked:
+            return
+        # x-ndw4-authenticate is the documented token indicator. Interactive
+        # NDW4 alone is only a compatibility hint, not proof of token support.
+        self.session.cookies.clear()
+        try:
+            response = self.session.get(self.url + '/auth', timeout=5, allow_redirects=False, verify=True)
+        finally:
+            self.session.cookies.clear()
+        header = response.headers.get('WWW-Authenticate', '')
+        if response.status_code not in (200, 401):
+            raise AuthError(f'Не удалось проверить возможности роутера: HTTP {response.status_code}')
+        if not re.search(r'\bx-ndw4-(?:authenticate|interactive)(?![a-z0-9_-])', header, re.I):
+            raise AuthError('У Роутера отсутствует поддержка авторизации по токену, используйте имя пользователя и пароль')
+        self._token_capability_checked = True
+
+    def _request_with_token(self, method, path, **kwargs):
+        # Не повторяем ошибочный токен на каждом опросе роутера.
+        if self._failed_at and time.monotonic() - self._failed_at < 300:
+            raise AuthError(self._last_error)
+        try:
+            return self._send_with_token(method, path, **kwargs)
+        except AuthError as exc:
+            self._failed_at = time.monotonic()
+            self._last_error = str(exc)
+            raise
+
+    def _send_with_token(self, method, path, **kwargs):
+        self._check_token_capability()
+        token = self._token_value()
+        headers = dict(kwargs.pop('headers', {}) or {})
+        # Do not let callers override the token header using different casing.
+        if any(k.lower() == 'x-ndma-tkn' for k in headers):
+            raise ValueError('Заголовок токена задаётся клиентом')
+        headers['X-NDMA-TKN'] = token
+        kwargs['verify'] = True
+        kwargs['allow_redirects'] = False
+        self.session.cookies.clear()
+        try:
+            response = self.session.request(method, self.url + path, headers=headers, **kwargs)
+        finally:
+            self.session.cookies.clear()
+        if response.status_code in (401, 403):
+            raise AuthError(f'Роутер отклонил доступ по токену (HTTP {response.status_code}); проверьте токен, права и поддержку')
+        return response
+
     def authenticate(self):
-        """Проверить вход; вернуть NDW2, NDW4 или existing, если вход не потребовался."""
+        """Проверить вход или токен, не сохраняя учётные данные."""
         if not self.auth_enabled:
             raise AuthError('Авторизация отключена: в адресе указан порт')
         with self._lock:
+            if self.credential_type == 'token':
+                response = self._request_with_token('GET', '/rci/show/version', timeout=5)
+                if response.status_code != 200:
+                    raise AuthError(f'Проверка токена: HTTP {response.status_code}')
+                return 'токен'
             if not self._authenticated:
                 self._authenticate()
             return self.auth_method
@@ -337,7 +461,12 @@ class KeeneticClient:
             raise ValueError('Invalid RCI path')
         kwargs.setdefault('timeout', 5)
         kwargs.setdefault('allow_redirects', False)
+        headers = requests.structures.CaseInsensitiveDict(kwargs.pop('headers', None) or {})
+        headers['User-agent'] = APP_NAME_LONG
+        kwargs['headers'] = headers
         with self._lock:
+            if self.auth_enabled and self.credential_type == 'token':
+                return self._request_with_token(method, path, **kwargs)
             if self.auth_enabled and not self._authenticated:
                 self._authenticate()
             response = self.session.request(method, self.url + path, **kwargs)

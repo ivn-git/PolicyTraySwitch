@@ -252,10 +252,12 @@ class VPNTrayApp:
 ##################################### ФУНКЦИИ УПРАВЛЕНИЯ РОУТЕРОМ ############################################
 
     def router_client(self):
-        key = (self.config['router_url'], self.config.get('router_username', ''))
+        key = (self.config['router_url'], self.config.get('router_username', ''),
+               self.config.get('router_auth_method', 'password'))
         with self._router_client_lock:
             if self._router_client is None or self._router_client_key != key:
-                self._router_client = KeeneticClient(*key, logger=log, registry_path=get_instance_registry_path())
+                self._router_client = KeeneticClient(key[0], key[1], credential_type=key[2],
+                                                     logger=log, registry_path=get_instance_registry_path())
                 self._router_client_key = key
             return self._router_client
 

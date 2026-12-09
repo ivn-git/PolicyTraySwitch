@@ -14,6 +14,7 @@ from build import CONFIG_FILE, APP_NAME, APP_NAME_LONG, APP_ICON_DIR, APP_ICON, 
 import re
 import threading
 import queue
+from urllib.parse import urlsplit
 import tkinter as tk
 from tkinter import ttk, messagebox
 
@@ -22,7 +23,8 @@ from typing import Any
 
 import requests
 from keenetic_auth import (KeeneticClient, AuthError, normalize_url, uses_auth, save_password,
-                           get_application_hash, get_instance_registry_path)
+                           get_application_hash, get_instance_registry_path, save_token, load_token,
+                           validate_token, mask_token)
 import wmi
 from PIL import Image, ImageTk 
 import winreg
@@ -164,6 +166,64 @@ log = setup_log()
 
 DEF_GEOMETRY = "1000x600+100+100"
 
+
+def add_entry_context_menu(entry):
+    """Контекстное меню редактирования для одного текстового поля."""
+    menu = tk.Menu(entry, tearoff=False)
+
+    def is_editable():
+        return not (entry.instate(('disabled',)) or entry.instate(('readonly',)))
+
+    def copy_selection(cut=False):
+        if not entry.selection_present():
+            return
+        first, last = entry.index(tk.SEL_FIRST), entry.index(tk.SEL_LAST)
+        # Стандартное копирование Tk в маскированных полях копирует маску.
+        text = entry.tk.call('string', 'range', entry.get(), first, last - 1)
+        try:
+            entry.clipboard_clear()
+            entry.clipboard_append(text)
+        except tk.TclError:
+            return
+        if cut and is_editable():
+            entry.delete(first, last)
+
+    def paste():
+        if not is_editable():
+            return
+        try:
+            text = entry.clipboard_get()
+        except tk.TclError:
+            return
+        if entry.selection_present():
+            first = entry.index(tk.SEL_FIRST)
+            entry.delete(tk.SEL_FIRST, tk.SEL_LAST)
+            entry.icursor(first)
+        entry.insert(tk.INSERT, text)
+
+    menu.add_command(label="Вырезать", command=lambda: copy_selection(cut=True))
+    menu.add_command(label="Копировать", command=copy_selection)
+    menu.add_command(label="Вставить", command=paste)
+
+    def show_menu(event):
+        entry.focus_set()
+        selected = entry.selection_present()
+        editable = is_editable()
+        try:
+            entry.clipboard_get()
+            has_clipboard_text = True
+        except tk.TclError:
+            has_clipboard_text = False
+        menu.entryconfig(0, state=tk.NORMAL if selected and editable else tk.DISABLED)
+        menu.entryconfig(1, state=tk.NORMAL if selected and not entry.instate(('disabled',)) else tk.DISABLED)
+        menu.entryconfig(2, state=tk.NORMAL if editable and has_clipboard_text else tk.DISABLED)
+        menu.tk_popup(event.x_root, event.y_root)
+        return 'break'
+
+    entry.bind('<Button-3>', show_menu, add='+')
+    return menu
+
+
 class SettingsGUI:
     def __init__(self, root, config_file=CONFIG_FILE):
 
@@ -195,6 +255,9 @@ class SettingsGUI:
         self.router_username = self.config.get("router_username", "")
         self._pending_password = None
         self._pending_password_key = None
+        self.router_auth_method = self.config.get("router_auth_method", "password")
+        self._pending_token = None
+        self._pending_token_url = None
         
         # Синхронизируем статус автозагрузки в конфиге с реальным состоянием в реестре
         if self.config["autorun"]!= is_autorun_enabled():
@@ -364,6 +427,7 @@ class SettingsGUI:
         address_frame.grid(row=0, column=1, sticky=tk.W, padx=10, pady=10)
         self.router_url_var = tk.StringVar(value=self.config.get("router_url", "http://192.168.1.1"))
         self.router_url_entry = ttk.Entry(address_frame, width=30, textvariable=self.router_url_var)
+        add_entry_context_menu(self.router_url_entry)
         self.router_url_entry.pack(side=tk.LEFT)
         self.router_url_entry.bind("<FocusOut>", validate_router_url)
         ToolTip(self.router_url_entry,
@@ -435,6 +499,7 @@ class SettingsGUI:
         # Device MAC
         ttk.Label(frame, text="MAC адрес устройства:", font=("Arial", 10)).grid(row=1, column=0, sticky=tk.W, padx=10, pady=10)
         self.device_mac_entry = ttk.Entry(frame, width=30)
+        add_entry_context_menu(self.device_mac_entry)
         self.device_mac_entry.insert(0, self.config.get("device_mac", "00:11:22:33:44:55"))
         self.device_mac_entry.grid(row=1, column=1, sticky=tk.W, padx=10, pady=10)
         self.device_mac_entry.bind("<FocusOut>", validate_mac_address)
@@ -1071,6 +1136,13 @@ class SettingsGUI:
             return None
         return self._pending_password if key == self._pending_password_key else None
 
+    def _token_for(self, url):
+        try:
+            key = normalize_url(url)
+        except ValueError:
+            return None
+        return self._pending_token if key == self._pending_token_url else None
+
     def open_auth_dialog(self):
         url = self.router_url_entry.get().strip()
         try:
@@ -1087,15 +1159,24 @@ class SettingsGUI:
             normalize_url(self.router_url_entry.get())
             username = self.router_username.strip()
             password = self._password_for(self.router_url_entry.get(), username)
-            if uses_auth(self.router_url_entry.get()) and self._pending_password and password is None:
-                raise ValueError("Пароль введён для другого адреса или имени. Откройте «Авторизация» и введите его заново.")
-            if password and uses_auth(self.router_url_entry.get()):
-                save_password(self.router_url_entry.get(), username, password, registry_path=self.REG_PATH)
+            url = self.router_url_entry.get()
+            token = self._token_for(url)
+            if uses_auth(url) and self.router_auth_method == 'password':
+                if self._pending_password and password is None:
+                    raise ValueError("Пароль введён для другого адреса или имени. Откройте «Авторизация» и введите его заново.")
+                if password:
+                    save_password(url, username, password, registry_path=self.REG_PATH)
+            if uses_auth(url) and self.router_auth_method == 'token':
+                if self._pending_token and token is None:
+                    raise ValueError("Токен введён для другого адреса. Откройте «Авторизация» и введите его заново.")
+                if token:
+                    save_token(url, token, registry_path=self.REG_PATH)
         except (ValueError, OSError) as exc:
             log.error("Не удалось сохранить параметры авторизации: %s", exc)
-            messagebox.showerror("Ошибка сохранения пароля", str(exc))
+            messagebox.showerror("Ошибка сохранения авторизации", str(exc))
             return False
         self.config["router_username"] = username
+        self.config["router_auth_method"] = self.router_auth_method
         # Обновляем конфиг из полей
         self.config["router_url"] = self.router_url_entry.get().strip()
         self.config["device_mac"] = self.device_mac_entry.get().strip()
@@ -1115,6 +1196,8 @@ class SettingsGUI:
             return False
         self._pending_password = None
         self._pending_password_key = None
+        self._pending_token = None
+        self._pending_token_url = None
         self._router_client = None
         self._router_client_key = None
         for item in self.switches:
@@ -1178,9 +1261,11 @@ class SettingsGUI:
         username = self.router_username.strip()
         password = self._password_for(router_url, username)
         try:
-            key = (normalize_url(router_url), username, password)
+            token = self._token_for(router_url)
+            key = (normalize_url(router_url), username, password, self.router_auth_method, token)
             if key != self._router_client_key:
-                self._router_client = KeeneticClient(router_url, username, password, logger=log, registry_path=self.REG_PATH)
+                self._router_client = KeeneticClient(router_url, username, password, logger=log, registry_path=self.REG_PATH,
+                                                     credential_type=self.router_auth_method, token=token)
                 self._router_client_key = key
             client = self._router_client
         except ValueError as exc:
@@ -1331,14 +1416,12 @@ class SB:
 
     def set_custom(self, text, fg=None, bg=None, font=None):
         """Метод для передачи любых кастомных параметров на лету."""
-        config = {"text": text}
-        if fg:
-            config["fg"] = fg
-        if bg:
-            config["bg"] = bg
-        if font:
-            config["font"] = font
-        self.label.config(**config)
+        self.label.config(
+            text=text,
+            fg=fg or self.original_config["fg"],
+            bg=bg or self.original_config["bg"],
+            font=font or self.original_config["font"],
+        )
 
     def reset(self):
         """Мгновенно сбрасывает статус-бар к первоначальному виду."""
@@ -1388,7 +1471,7 @@ class ToolTip:
             self.tip_window = None
 
 class AuthDialog(tk.Toplevel):
-    """Проверяет и применяет данные, но не сохраняет их до сохранения настроек."""
+    """Изменения применяются кнопкой ОК и записываются при сохранении настроек."""
 
     def __init__(self, settings, url):
         super().__init__(settings.root)
@@ -1404,32 +1487,63 @@ class AuthDialog(tk.Toplevel):
 
         frame = ttk.Frame(self, padding=12)
         frame.pack(fill=tk.BOTH, expand=True)
-        ttk.Label(frame, text="Имя пользователя:").grid(row=0, column=0, sticky=tk.W, pady=4)
-        self.username_entry = ttk.Entry(frame, width=30)
+        self.method = tk.StringVar(value=settings.router_auth_method)
+        methods = ttk.Frame(frame)
+        methods.pack(anchor=tk.W, pady=(0, 8))
+        self.password_radio = ttk.Radiobutton(methods, text="По паролю", value="password", variable=self.method, command=self._show_method)
+        self.password_radio.pack(side=tk.LEFT, padx=(0, 12))
+        self.token_radio = ttk.Radiobutton(methods, text="По токену", value="token", variable=self.method, command=self._show_method)
+        self.token_radio.pack(side=tk.LEFT)
+
+        self.password_frame = ttk.Frame(frame)
+        ttk.Label(self.password_frame, text="Имя пользователя:").grid(row=0, column=0, sticky=tk.W, pady=4)
+        self.username_entry = ttk.Entry(self.password_frame, width=30)
+        add_entry_context_menu(self.username_entry)
         self.username_entry.insert(0, settings.router_username)
         self.username_entry.grid(row=0, column=1, sticky=tk.EW, pady=4)
-        ttk.Label(frame, text="Новый пароль:").grid(row=1, column=0, sticky=tk.W, pady=4)
-        self.password_entry = ttk.Entry(frame, width=30, show="•")
+        ttk.Label(self.password_frame, text="Новый пароль:").grid(row=1, column=0, sticky=tk.W, pady=4)
+        self.password_entry = ttk.Entry(self.password_frame, width=30, show="•")
+        add_entry_context_menu(self.password_entry)
         self.password_entry.grid(row=1, column=1, sticky=tk.EW, pady=4)
-        ttk.Label(frame, text="Пустое поле: использовать ранее введённый или сохранённый пароль.",
+        ttk.Label(self.password_frame, text="Пустое поле: использовать ранее введённый или сохранённый пароль.",
+                  wraplength=340).grid(row=2, column=0, columnspan=2, sticky=tk.W, pady=(4, 8))
+
+        self.token_frame = ttk.Frame(frame)
+        ttk.Label(self.token_frame, text="Текущий токен:").grid(row=0, column=0, sticky=tk.W, pady=4)
+        token_read_error = False
+        try:
+            current_token = settings._token_for(url) or load_token(url, registry_path=settings.REG_PATH)
+            token_text = mask_token(current_token)
+        except (OSError, UnicodeError, ValueError):
+            token_text = 'Не удалось прочитать'
+            token_read_error = True
+        self.token_label = ttk.Label(self.token_frame, text=token_text)
+        self.token_label.grid(row=0, column=1, sticky=tk.W, pady=4)
+        ttk.Label(self.token_frame, text="Новый токен:").grid(row=1, column=0, sticky=tk.W, pady=4)
+        self.token_entry = ttk.Entry(self.token_frame, width=30, show="•")
+        add_entry_context_menu(self.token_entry)
+        self.token_entry.grid(row=1, column=1, sticky=tk.EW, pady=4)
+        ttk.Label(self.token_frame, text="Пустое поле: использовать ранее введённый или сохранённый токен.",
                   wraplength=340).grid(row=2, column=0, columnspan=2, sticky=tk.W, pady=(4, 8))
         ttk.Label(frame, text="«ОК» применяет ввод; сохранение — кнопкой «Сохранить» в настройках.",
-                  wraplength=340).grid(row=3, column=0, columnspan=2, sticky=tk.W, pady=(0, 8))
-        buttons = ttk.Frame(frame)
-        buttons.grid(row=4, column=0, columnspan=2, sticky=tk.E)
-        self.auth_button = ttk.Button(buttons, text="Авторизовать", command=self.authorize)
+                  wraplength=340).pack(anchor=tk.W, pady=(0, 8))
+        self.buttons = ttk.Frame(frame)
+        self.buttons.pack(anchor=tk.E)
+        self.auth_button = ttk.Button(self.buttons, text="Авторизовать", command=self.authorize)
         self.auth_button.pack(side=tk.LEFT, padx=(0, 8))
-        self.ok_button = ttk.Button(buttons, text="ОК", command=self.accept)
+        self.ok_button = ttk.Button(self.buttons, text="ОК", command=self.accept)
         self.ok_button.pack(side=tk.LEFT, padx=(0, 8))
-        ttk.Button(buttons, text="Отменить", command=self.cancel).pack(side=tk.LEFT)
+        ttk.Button(self.buttons, text="Отменить", command=self.cancel).pack(side=tk.LEFT)
+        self._show_method()
+        if token_read_error:
+            settings.sb.set_error('Не удалось прочитать сохранённый токен')
 
-        # Центрируем по окну настроек после расчёта размера содержимого.
+        # Сначала рассчитываем размер, затем показываем окно по центру настроек.
         settings.root.update_idletasks()
         self.update_idletasks()
         width, height = self.winfo_reqwidth(), self.winfo_reqheight()
         x = settings.root.winfo_rootx() + (settings.root.winfo_width() - width) // 2
         y = settings.root.winfo_rooty() + (settings.root.winfo_height() - height) // 2
-        # В Tk отрицательное смещение измеряется от правого/нижнего края экрана.
         if x < 0:
             x += width - self.winfo_screenwidth()
         if y < 0:
@@ -1437,7 +1551,21 @@ class AuthDialog(tk.Toplevel):
         self.geometry(f"{x:+d}{y:+d}")
         self.deiconify()
         self.grab_set()
-        self.username_entry.focus_set()
+        (self.token_entry if self.method.get() == 'token' else self.username_entry).focus_set()
+
+    def _show_method(self):
+        self.password_frame.pack_forget()
+        self.token_frame.pack_forget()
+        selected = self.token_frame if self.method.get() == 'token' else self.password_frame
+        selected.pack(fill=tk.X, before=self.buttons)
+        token_over_http = self.method.get() == 'token' and urlsplit(normalize_url(self.url)).scheme != 'https'
+        self.auth_button.config(state=tk.DISABLED if token_over_http else tk.NORMAL)
+        if token_over_http:
+            self.settings.sb.set_custom('Для авторизации по токену нужен адрес HTTPS.')
+        elif self.method.get() == 'password':
+            self.settings.sb.set_custom('Выбрана авторизация по паролю.')
+        else:
+            self.settings.sb.set_custom('Выбрана авторизация по токену.')
 
     def cancel(self):
         if self.checking:
@@ -1447,52 +1575,91 @@ class AuthDialog(tk.Toplevel):
         self.destroy()
 
     def accept(self):
-        username = self.username_entry.get().strip()
-        password = self.password_entry.get()
-        if password and not username:
-            self.settings.sb.set_error("Укажите имя пользователя для нового пароля")
-            return
-        if password:
-            self.settings._pending_password = password
-            self.settings._pending_password_key = (normalize_url(self.url), username)
-        elif self.settings._password_for(self.url, username) is None:
-            self.settings._pending_password = None
-            self.settings._pending_password_key = None
-        self.settings.router_username = username
-        self.settings.mark_changed("router_username", value=username != self.settings.config.get("router_username", ""))
-        self.settings.mark_changed("router_password", value=bool(self.settings._pending_password))
+        method = self.method.get()
+        if method == 'password':
+            username = self.username_entry.get().strip()
+            password = self.password_entry.get()
+            if password and not username:
+                self.settings.sb.set_error("Укажите имя пользователя для нового пароля")
+                return
+            if password:
+                self.settings._pending_password = password
+                self.settings._pending_password_key = (normalize_url(self.url), username)
+            elif self.settings._password_for(self.url, username) is None:
+                self.settings._pending_password = None
+                self.settings._pending_password_key = None
+            self.settings.router_username = username
+            self.settings.mark_changed("router_username", value=username != self.settings.config.get("router_username", ""))
+            self.settings.mark_changed("router_password", value=bool(self.settings._pending_password))
+        else:
+            token = self.token_entry.get()
+            if token:
+                try:
+                    validate_token(token)
+                except ValueError as exc:
+                    self.settings.sb.set_error(str(exc))
+                    return
+                self.settings._pending_token = token
+                self.settings._pending_token_url = normalize_url(self.url)
+            elif self.settings._token_for(self.url) is None:
+                self.settings._pending_token = None
+                self.settings._pending_token_url = None
+            self.settings.mark_changed("router_token", value=bool(self.settings._pending_token))
+        self.settings.router_auth_method = method
+        self.settings.mark_changed("router_auth_method", value=method != self.settings.config.get("router_auth_method", "password"))
         self.settings._router_client = None
         self.settings._router_client_key = None
+        self.settings.sb.set_custom('Настройки авторизации применены. Для записи нажмите «Сохранить».')
         self.destroy()
 
     def _set_checking(self, checking):
         self.checking = checking
         state = tk.DISABLED if checking else tk.NORMAL
-        for widget in (self.auth_button, self.ok_button, self.username_entry, self.password_entry):
+        for widget in (self.auth_button, self.ok_button, self.username_entry, self.password_entry,
+                       self.token_entry, self.password_radio, self.token_radio):
             widget.config(state=state)
+        if not checking:
+            self._show_method()
 
     def authorize(self):
+        method = self.method.get()
         username = self.username_entry.get().strip()
-        if not username:
-            self.settings.sb.set_error("Укажите имя пользователя роутера")
-            self.username_entry.focus_set()
-            return
-        password = self.password_entry.get() or self.settings._password_for(self.url, username)
+        password = None
+        token = None
+        if method == 'password':
+            if not username:
+                self.settings.sb.set_error("Укажите имя пользователя роутера")
+                self.username_entry.focus_set()
+                return
+            password = self.password_entry.get() or self.settings._password_for(self.url, username)
+        else:
+            if urlsplit(normalize_url(self.url)).scheme != 'https':
+                self.settings.sb.set_custom('Для авторизации по токену нужен адрес HTTPS.')
+                return
+            token = self.token_entry.get() or self.settings._token_for(self.url)
+            if token:
+                try:
+                    validate_token(token)
+                except ValueError as exc:
+                    self.settings.sb.set_error(str(exc))
+                    return
         self._set_checking(True)
         self.settings.sb.set_loading("Проверка авторизации...")
-        threading.Thread(target=self._check_login, args=(username, password), daemon=True).start()
+        threading.Thread(target=self._check_login, args=(method, username, password, token), daemon=True).start()
         self.after(100, self._show_result)
 
-    def _check_login(self, username, password):
+    def _check_login(self, method, username, password, token):
         # Фоновый поток не обращается к виджетам Tkinter.
         client = None
         try:
             client = KeeneticClient(self.url, username, password, logger=log,
-                                    registry_path=self.settings.REG_PATH)
-            method = client.authenticate()
-            self.results.put((True, method, client.used_ndw2_fallback))
+                                    registry_path=self.settings.REG_PATH, credential_type=method, token=token)
+            result = client.authenticate()
+            self.results.put((True, result, client.used_ndw2_fallback))
         except AuthError as exc:
             self.results.put((False, str(exc), False))
+        except requests.exceptions.SSLError:
+            self.results.put((False, "Ошибка проверки HTTPS-сертификата роутера", False))
         except requests.exceptions.RequestException:
             self.results.put((False, "Ошибка подключения к роутеру", False))
         except Exception as exc:
@@ -1512,7 +1679,8 @@ class AuthDialog(tk.Toplevel):
             self.settings.sb.set_custom("Роутер доступен без входа: пароль не проверен.")
         elif success:
             suffix = " (резервный переход)" if fallback else ""
-            self.settings.sb.set_success(f"Авторизация {result} выполнена{suffix}.")
+            method = "по токену" if result == 'токен' else result
+            self.settings.sb.set_success(f"Авторизация {method} выполнена{suffix}.")
         else:
             log.error("Настройки: %s", result)
             self.settings.sb.set_error(result)
