@@ -6,13 +6,12 @@ import importlib
 import site
 import sysconfig
 
-
+APP_VERSION = '1.0.0'
 APP_NAME = 'PolicyTraySwitch'
 APP_NAME_SHORT = 'PTS'
-APP_NAME_LONG = 'Policy Tray Switch'
+APP_NAME_LONG = f'Policy Tray Switch v{APP_VERSION}'
 APP_DESCRIPTION = "Policy Tray Switch Application for Keenetic Router"
 
-APP_VERSION = '1.0.0'
 APP_PUBLISHER = "IVN-git"
 
 APP_ICON = "icon-app.png"
