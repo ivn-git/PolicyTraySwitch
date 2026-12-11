@@ -17,6 +17,7 @@ import queue
 from urllib.parse import urlsplit
 import tkinter as tk
 from tkinter import ttk, messagebox
+import tkinter.font as tkfont
 
 import copy
 from typing import Any
@@ -578,6 +579,10 @@ class SettingsGUI:
         frame = ttk.Frame(notebook)
         notebook.add(frame, text="Переключатели политик")
 
+        # Выделенный шрифт
+        bold_font = tkfont.nametofont("TkDefaultFont").copy()
+        bold_font.configure(weight="bold")
+
         # Сетка для всей вкладки
         frame.columnconfigure(0, weight=1)  # Левая таблица (Активные)
         frame.columnconfigure(1, weight=0)  # Кнопки (Фикс)
@@ -624,7 +629,7 @@ class SettingsGUI:
         # Текст серый (цвет #808080 или "gray")
         self.active_treeview.tag_configure("unavailable", foreground="gray")
         # Текст жирный (семейство и размер шрифта подстроятся автоматически)
-        self.active_treeview.tag_configure("new", font=("", 0, "bold"))
+        self.active_treeview.tag_configure("new", font=bold_font)
         
         # Скроллбар для активных
         left_scroll = ttk.Scrollbar(left_frame, orient="vertical", command=self.active_treeview.yview)
@@ -677,7 +682,7 @@ class SettingsGUI:
         # Текст серый (цвет #808080 или "gray")
         self.hidden_treeview.tag_configure("unavailable", foreground="gray")
         # Текст жирный (семейство и размер шрифта подстроятся автоматически)
-        self.hidden_treeview.tag_configure("new", font=("", 0, "bold"))
+        self.hidden_treeview.tag_configure("new", font=bold_font)
         
         # Скроллбар для скрытых
         right_scroll = ttk.Scrollbar(right_frame, orient="vertical", command=self.hidden_treeview.yview)
