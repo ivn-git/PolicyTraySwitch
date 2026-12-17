@@ -3,7 +3,8 @@
 
 from build import CONFIG_FILE, APP_NAME, APP_NAME_LONG, APP_ICON_DIR, APP_ICON_TRAY, APP_ICON, APP_ICON_TRAY_LINK_DOWN
 
-from settings_gui import log, get_app_path, get_data_path, is_onedir_build
+from settings_gui import (log, get_app_path, get_data_path, is_onedir_build,
+                          CONFIG_LOCK, refresh_device_name)
 import sys
 import os
 
@@ -32,6 +33,7 @@ class VPNTrayApp:
         self.config_file = config_file
         self.icon = None 
         self.config = self.load_config(config_file)
+        self.host_name = self.config.get('device_name') or self.config.get('device_mac', '')
         self._router_client = None
         self._router_client_key = None
         self._router_error = None
@@ -57,7 +59,7 @@ class VPNTrayApp:
         # Синхронизируем статус автозагрузки в конфиге с реальным состоянием в системе
         if self.config["autorun"]!= is_autorun_enabled():
             self.config["autorun"]= not self.config["autorun"]
-            self.save_config()
+            self.save_config('autorun')
        
         # Создаем иконки для разных состояний
         self.icons = {
@@ -77,7 +79,7 @@ class VPNTrayApp:
 
         config = None
         try:
-            with open(config_file, 'r', encoding='utf-8') as f:
+            with CONFIG_LOCK, open(config_file, 'r', encoding='utf-8') as f:
                 config = json.load(f)                   
         except Exception as e:
             MB.error(APP_NAME_LONG, f"Ошибка чтения конфигурации: {e} \n Если это первый запуск приложения, убедитесь что вы не забыли сохранить конфигурацию на предыдущем шаге, попробуйте снова", 
@@ -105,13 +107,17 @@ class VPNTrayApp:
 
         return config
 
-    def save_config(self):
-        """Сохраняет текущую конфигурацию в файл"""
-        config_file = get_app_path(CONFIG_FILE)
-        try:           
-            with open(config_file, 'w', encoding='utf-8') as f:
-                json.dump(self.config, f, indent=4, ensure_ascii=False)
-                log.debug(f"✅ Конфигурация сохранена в: {config_file}")
+    def save_config(self, *fields):
+        """Сохраняет изменённые из трея значения, не затирая настройки."""
+        try:
+            with CONFIG_LOCK:
+                with open(self.config_file, 'r', encoding='utf-8') as f:
+                    config = json.load(f)
+                for field in fields:
+                    config[field] = self.config[field]
+                with open(self.config_file, 'w', encoding='utf-8') as f:
+                    json.dump(config, f, indent=4, ensure_ascii=False)
+            log.debug(f"✅ Конфигурация сохранена в: {self.config_file}")
         except Exception as e:
             log.error(f"❌ Ошибка сохранения конфигурации: {e}")
 
@@ -217,7 +223,7 @@ class VPNTrayApp:
         success, error_msg = autorun(enable=True)
         if success:
             self.config["autorun"] = True
-            self.save_config()
+            self.save_config('autorun')
             MB.show(APP_NAME_LONG, f"Автозагрузка включена: {sys.executable}", queue_obj=self.main_thread_action_queue)
         else:
             MB.error(APP_NAME_LONG, error_msg)
@@ -239,7 +245,7 @@ class VPNTrayApp:
         success, error_msg = autorun(enable=False)
         if success:
             self.config["autorun"] = False
-            self.save_config()
+            self.save_config('autorun')
             MB.show(APP_NAME_LONG, f"Автозагрузка отключена: {sys.executable}", queue_obj=self.main_thread_action_queue)
         else:
             MB.error(APP_NAME_LONG, error_msg)
@@ -260,6 +266,16 @@ class VPNTrayApp:
                                                      logger=log, registry_path=get_instance_registry_path())
                 self._router_client_key = key
             return self._router_client
+
+    def update_device_name(self):
+        """Берёт обновлённое имя из конфигурации и меняет подсказку."""
+        try:
+            with CONFIG_LOCK, open(self.config_file, 'r', encoding='utf-8') as f:
+                self.host_name = json.load(f).get('device_name') or self.config['device_mac']
+            if self.icon:
+                self.update_icon_state()
+        except (OSError, ValueError) as exc:
+            log.warning("Не удалось прочитать имя устройства: %s", exc)
 
     def request_to_router(self, url, retry_count=3):
         for attempt in range(1, retry_count + 1):
@@ -362,7 +378,7 @@ class VPNTrayApp:
                 self.current_policy = obj.get('policy')
                 # Если политика хоста сменилась, обновляем меню (для обновления свойства default)
                 if old_current_policy != self.current_policy:
-                    log.debug(f"🔄 Текущая политика для устройства {target_mac} обновлена на {self.current_policy}")
+                    log.debug(f"🔄 Текущая политика для устройства {target_mac}-\"{self.host_name}\" обновлена на {self.current_policy}")
                     if self.icon:
                         self.icon.menu = self.create_menu()
                 if self.current_policy == switch_id:
@@ -421,14 +437,14 @@ class VPNTrayApp:
             request_status = status_list[0].get("status", "") if status_list else ""
 
             if request_status == "error":
-                err_msg = f"Ошибка отправки команды для {switch_id} : \n Сервер вернул 'error' статус\n Проверьте что выбранная политика существует\n в настройках роутера"
+                err_msg = f"Ошибка отправки команды для {switch_id} - \"{self.host_name}\" : \n Сервер вернул 'error' статус\n Проверьте что выбранная политика существует\n в настройках роутера"
                 MB.error(APP_NAME_LONG, err_msg, queue_obj=self.main_thread_action_queue)
                 return False, err_msg
             
             time.sleep(0.5)
-            return True, f'Команды отправлена для {switch_id} успешно'
+            return True, f'Команды отправлена для {switch_id} - \"{self.host_name}\" успешно'
         except requests.exceptions.RequestException as e:
-            return False, f"Ошибка отправки команды для {switch_id} : {str(e)}"
+            return False, f"Ошибка отправки команды для {switch_id} - \"{self.host_name}\" : {str(e)}"
 
     def on_toggle_action(self, icon=None, item=None):
         """Основное действие переключения (вызывается при клике)"""
@@ -578,23 +594,29 @@ class VPNTrayApp:
 
         # 2. Формируем текст подсказки строго на основе входящего статуса (state)
         if state == "unavailable":
-            self.icon.title = f"⚠️ {self._router_error}" if self._router_error else "⚠️ Роутер недоступен"
+            title = f"⚠️ {self._router_error}" if self._router_error else "⚠️ Роутер недоступен"
         elif state == "initializing":
-            self.icon.title = "🔄 Инициализация..."           
+            title = "🔄 Инициализация..."
         elif state == "policy_unavailable":
             switch_name = self.get_switch_name(self.current_switch)
-            self.icon.title = f"⚠️ Ошибка: Политика {switch_name} не доступна!"
+            title = f"⚠️ Ошибка: Политика {switch_name} не доступна!"
         elif state == "host_unavailable":
-            self.icon.title = f"⚠️ Ошибка: Устройство с MAC {self.config['device_mac']} не найдено в роутере!"    
+            title = f"⚠️ Ошибка: Устройство с MAC {self.config['device_mac']} не найдено в роутере!"
         else:
             # Стандартные рабочие статусы            
             status = status_suff.get(state, "Неизвестно")
             switch_name = self.get_switch_name(self.current_switch)
             
             if self.current_interface_name:
-                self.icon.title = f"{switch_name} ({self.current_interface_name}): {status}\nLink = {self.current_interface_link}"
+                title = f"{switch_name} ({self.current_interface_name}): {status}\nLink = {self.current_interface_link}"
             else:
-                self.icon.title = f"{switch_name}: {status}"
+                title = f"{switch_name}: {status}"
+        mac = self.config['device_mac']
+        name = self.host_name or mac
+        name = name.encode('utf-16-le')[:80].decode('utf-16-le', errors='ignore')
+        device = f'"{name}" ({mac})' if name.lower() != mac.lower() else f'{mac}'
+        title = f"Host:\n{device}\n\nPolicy:\n{title}"
+        self.icon.title = title.encode('utf-16-le')[:254].decode('utf-16-le', errors='ignore')
         self.icon.update_menu()         
 
     @property
@@ -635,7 +657,7 @@ class VPNTrayApp:
             conf_changed = False
 
             self.settings_root.bind("<Destroy>", on_widget_destroy)
-            SettingsGUI(self.settings_root, self.config_file)
+            SettingsGUI(self.settings_root, self.config_file, on_device_name=self.update_device_name)
             self.settings_root.after(100, self.check_queue, self.settings_root)
             self.settings_root.mainloop()
 
@@ -645,6 +667,7 @@ class VPNTrayApp:
             log.debug("Настройки были изменены, перезагружаем конфигурацию и обновляем интерфейс...")
             # После закрытия GUI перезагружаем конфиг
             self.config = self.load_config(self.config_file)
+            self.host_name = self.config.get('device_name') or self.config.get('device_mac', '')
             with self._router_client_lock:
                 self._router_client = None
                 self._router_client_key = None
@@ -671,7 +694,7 @@ class VPNTrayApp:
         
         # Сохраняем последний использованный переключатель
         self.config["last_switch"] = switch_id
-        self.save_config()
+        self.save_config('last_switch')
         
         # Получаем состояние нового переключателя
         new_state, err_msg = self.get_switch_state_from_router()
@@ -773,6 +796,11 @@ class VPNTrayApp:
             check_thread = threading.Thread(target=self.periodic_state_check, 
                                         daemon=True)
             check_thread.start()
+            try:
+                refresh_device_name(self.config_file, self.router_client(),
+                                    self.config['device_mac'], self.update_device_name)
+            except ValueError as exc:
+                log.warning("Не удалось подготовить запрос имени устройства: %s", exc)
             log.info("-" * 50, extra={'space': '\n'})
             log.info("Приложение запущено!")
             log.info("-" * 50)

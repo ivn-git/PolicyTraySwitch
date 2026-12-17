@@ -163,6 +163,41 @@ def setup_log():
 
 log = setup_log()
 
+# Конфиг используют окно настроек и поток трея.
+CONFIG_LOCK = threading.RLock()
+
+
+def refresh_device_name(config_file, client, mac, on_update=None, close_client=False):
+    """Получает имя устройства и сохраняет его в конфигурацию в фоне."""
+    def worker():
+        try:
+            response = client.request('GET', '/rci/show/ip/hotspot/host', timeout=5)
+            response.raise_for_status()
+            hosts = response.json()
+            if not isinstance(hosts, list):
+                raise ValueError('Неожиданный формат списка устройств')
+            host = next((item for item in hosts if isinstance(item, dict)
+                         and str(item.get('mac', '')).strip().lower() == mac.strip().lower()), None)
+            name = (host.get('name') or host.get('hostname')) if host else None
+            if not isinstance(name, str) or not name.strip():
+                return
+            with CONFIG_LOCK:
+                with open(config_file, 'r', encoding='utf-8') as f:
+                    config = json.load(f)
+                config['device_name'] = name.strip()
+                with open(config_file, 'w', encoding='utf-8') as f:
+                    json.dump(config, f, indent=4, ensure_ascii=False)
+            if on_update:
+                on_update()
+        except (requests.exceptions.RequestException, ValueError, OSError) as exc:
+            log.warning("Не удалось обновить имя устройства: %s", exc)
+        finally:
+            if close_client:
+                client.session.close()
+
+    threading.Thread(target=worker, daemon=True).start()
+
+
 ################################ Основной класс приложения и функции для работы с конфигурацией ################################
 
 DEF_GEOMETRY = "1000x600+100+100"
@@ -226,11 +261,12 @@ def add_entry_context_menu(entry):
 
 
 class SettingsGUI:
-    def __init__(self, root, config_file=CONFIG_FILE):
+    def __init__(self, root, config_file=CONFIG_FILE, on_device_name=None):
 
 
         
         self.root = root
+        self.on_device_name = on_device_name
         self.root.title(f"{APP_NAME_LONG} - Настройки")
         self.root.resizable(True, True)
         self.load_window_settings()
@@ -274,15 +310,15 @@ class SettingsGUI:
 
         if os.path.exists(self.config_file):
             try:
-                with open(self.config_file, 'r', encoding='utf-8') as f:                   
+                with CONFIG_LOCK, open(self.config_file, 'r', encoding='utf-8') as f:
                     config_json=json.load(f)
-                    self.switches = copy.deepcopy(config_json.get("switches", []))
-                    self.mark_changed(value=False)
-                    if config_json.get("device_mac") != mac and mac is not None:
-                        if  messagebox.askyesno("Внимание", "MAC-адрес в конфигурации не совпадает с текущим MAC-адресом активного сетевого интерфейса. \n"\
-                                f"Хотите обновить MAC-адрес в конфигурации на текущий {mac}? \n"):
-                            config_json["device_mac"] = mac
-                    return config_json
+                self.switches = copy.deepcopy(config_json.get("switches", []))
+                self.mark_changed(value=False)
+                if config_json.get("device_mac") != mac and mac is not None:
+                    if  messagebox.askyesno("Внимание", "MAC-адрес в конфигурации не совпадает с текущим MAC-адресом активного сетевого интерфейса. \n"\
+                            f"Хотите обновить MAC-адрес в конфигурации на текущий {mac}? \n"):
+                        config_json["device_mac"] = mac
+                return config_json
             except Exception as e:
                 messagebox.showerror("Ошибка", f"Не удалось загрузить конфигурацию: {e}")
                 self.sb.set_error("Ошибка загрузки конфигурации. Проверьте файл config.json")
@@ -330,8 +366,24 @@ class SettingsGUI:
     def save_config(self):
         """Сохраняет конфигурацию в файл"""
         try:
-            with open(self.config_file, 'w', encoding='utf-8') as f:
-                json.dump(self.config, f, indent=4, ensure_ascii=False)
+            with CONFIG_LOCK:
+                if os.path.exists(self.config_file):
+                    with open(self.config_file, 'r', encoding='utf-8') as f:
+                        previous = json.load(f)
+                else:
+                    previous = {}
+                self.device_changed = (
+                    previous.get('device_mac', '').strip().lower() != self.config.get('device_mac', '').strip().lower()
+                    or previous.get('router_url', '').strip().rstrip('/').lower() != self.config.get('router_url', '').strip().rstrip('/').lower()
+                )
+                if self.device_changed:
+                    self.config.pop('device_name', None)
+                elif 'device_name' in previous:
+                    self.config['device_name'] = previous['device_name']
+                if 'last_switch' in previous:
+                    self.config['last_switch'] = previous['last_switch']
+                with open(self.config_file, 'w', encoding='utf-8') as f:
+                    json.dump(self.config, f, indent=4, ensure_ascii=False)
             self.mark_changed(value=False)
             self.root.conf_has_changes = True
             messagebox.showinfo("Успех", "Конфигурация сохранена успешно!")
@@ -512,14 +564,14 @@ class SettingsGUI:
         self.check_interval_var = tk.IntVar(value=self.config.get("check_interval", 2))
         check_interval_spin = ttk.Spinbox(frame, width=5, from_=1, to=60, textvariable=self.check_interval_var)
         check_interval_spin.grid(row=2, column=1, sticky=tk.W, padx=10, pady=10)
-        check_interval_spin.bind("<KeyRelease>", lambda e: self.mark_changed("check_interval", widget_or_var=check_interval_spin))
+        self.check_interval_var.trace_add("write", lambda *_: self.mark_changed("check_interval", widget_or_var=self.check_interval_var))
 
         # Command timeout
         ttk.Label(frame, text="Таймаут ответа роутера (сек):", font=("Arial", 10)).grid(row=3, column=0, sticky=tk.W, padx=10, pady=10)
         self.command_timeout_var = tk.IntVar(value=self.config.get("command_timeout", 5))
         command_timeout_spin = ttk.Spinbox(frame, width=5, from_=1, to=30, textvariable=self.command_timeout_var)
         command_timeout_spin.grid(row=3, column=1, sticky=tk.W, padx=10, pady=10)
-        command_timeout_spin.bind("<KeyRelease>", lambda e: self.mark_changed("command_timeout", widget_or_var=command_timeout_spin))
+        self.command_timeout_var.trace_add("write", lambda *_: self.mark_changed("command_timeout", widget_or_var=self.command_timeout_var))
 
         # Autorun checkbox
         self.autorun_var = tk.BooleanVar(value=self.config.get("autorun", False))
@@ -537,7 +589,7 @@ class SettingsGUI:
         self.ip_check_interval_var = tk.IntVar(value=self.config.get("ip_check_interval", 60))
         self.ip_check_interval_spin = ttk.Spinbox(frame_ip_mon, width=5, from_=1, to=300, textvariable=self.ip_check_interval_var)
         self.ip_check_interval_spin.pack(side= tk.LEFT, pady=5, padx=5)
-        self.ip_check_interval_spin.bind("<KeyRelease>", lambda e: self.mark_changed("ip_check_interval", widget_or_var=self.ip_check_interval_spin))
+        self.ip_check_interval_var.trace_add("write", lambda *_: self.mark_changed("ip_check_interval", widget_or_var=self.ip_check_interval_var))
         ToolTip(self.ip_check_interval_spin, 
                 " Рекомендуется устанавливать интервал не меньше 30 секунд,чтобы избежать \n"\
                 " возможных блокировок со стороны провайдера при частых запросах. \n"\
@@ -699,7 +751,7 @@ class SettingsGUI:
         self.edit_entry = None
         self.edit_entry_item = None
         self.edit_entry_original_name = None
-        self.update_data_from_router()  # Изначальная загрузка данных из роутера при создании вкладки
+        self.update_data_from_router(refresh_name=False)  # Изначальная загрузка данных из роутера при создании вкладки
         self.refresh_switches_tab()
 
 
@@ -1074,17 +1126,23 @@ class SettingsGUI:
 
         # 1. Автоматический режим для виджетов
         if key and widget_or_var is not None:
-            if hasattr(widget_or_var, 'get') and 'Variable' in type(widget_or_var).__name__:
+            if isinstance(widget_or_var, tk.IntVar):
+                # IntVar.get() вызывает ошибку, пока числовое поле пустое или некорректное.
+                raw_value = str(self.root.tk.globalgetvar(str(widget_or_var))).strip()
+                try:
+                    new_value = int(raw_value)
+                except ValueError:
+                    new_value = raw_value
+            elif isinstance(widget_or_var, tk.Variable):
                 new_value = widget_or_var.get()
             elif hasattr(widget_or_var, 'get'):
                 new_value = widget_or_var.get().strip()
             else:
-                return  # Неизвестный тип объекта — просто выходим
+                return
 
-            if self.config.get(key) == new_value:
-                self.has_unsaved_changes[key] = False
-            else:
-                self.has_unsaved_changes[key] = True
+            defaults = {"check_interval": 2, "command_timeout": 5,
+                        "ip_check_interval": 60, "autorun_ip_mon": False}
+            self.has_unsaved_changes[key] = self.config.get(key, defaults.get(key)) != new_value
 
         # 2. Ручной режим (Передан ТОЛЬКО ключ: self.mark_changed("switches"))
         # Позиционный аргумент key перехватит строку, а value по умолчанию станет True
@@ -1160,6 +1218,20 @@ class SettingsGUI:
 
     def on_save(self):
         """Обработчик нажатия кнопки Сохранить"""
+        numeric_values = {}
+        for key, variable, minimum, maximum, title in (
+            ("check_interval", self.check_interval_var, 1, 60, "Интервал опроса API роутера"),
+            ("command_timeout", self.command_timeout_var, 1, 30, "Таймаут ответа роутера"),
+            ("ip_check_interval", self.ip_check_interval_var, 1, 300, "Интервал опроса IP-монитора"),
+        ):
+            try:
+                number = int(str(self.root.tk.globalgetvar(str(variable))).strip())
+                if not minimum <= number <= maximum:
+                    raise ValueError
+            except ValueError:
+                messagebox.showerror("Ошибка ввода", f"{title}: введите целое число от {minimum} до {maximum}.")
+                return False
+            numeric_values[key] = number
         try:
             normalize_url(self.router_url_entry.get())
             username = self.router_username.strip()
@@ -1185,11 +1257,11 @@ class SettingsGUI:
         # Обновляем конфиг из полей
         self.config["router_url"] = self.router_url_entry.get().strip()
         self.config["device_mac"] = self.device_mac_entry.get().strip()
-        self.config["check_interval"] = self.check_interval_var.get()
-        self.config["command_timeout"] = self.command_timeout_var.get()
+        self.config["check_interval"] = numeric_values["check_interval"]
+        self.config["command_timeout"] = numeric_values["command_timeout"]
         self.config["autorun"] = self.autorun_var.get()
         self.config["autorun_ip_mon"] = self.autorun_ip_mon.get()
-        self.config["ip_check_interval"] = self.ip_check_interval_var.get()
+        self.config["ip_check_interval"] = numeric_values["ip_check_interval"]
         self.config["switches"] = [
             {
                 "id": item["id"], 
@@ -1199,6 +1271,14 @@ class SettingsGUI:
         ]
         if not self.save_config():
             return False
+        if self.device_changed and self.config['device_mac']:
+            try:
+                client = KeeneticClient(url, username, password, logger=log, registry_path=self.REG_PATH,
+                                        credential_type=self.router_auth_method, token=token)
+                refresh_device_name(self.config_file, client, self.config['device_mac'],
+                                    self.on_device_name, close_client=True)
+            except ValueError as exc:
+                log.warning("Не удалось подготовить запрос имени устройства: %s", exc)
         self._pending_password = None
         self._pending_password_key = None
         self._pending_token = None
@@ -1256,7 +1336,7 @@ class SettingsGUI:
             return None, None
 
 
-    def update_data_from_router(self):
+    def update_data_from_router(self, refresh_name=True):
 
         if self.is_request_fetching:
             return
@@ -1273,6 +1353,9 @@ class SettingsGUI:
                                                      credential_type=self.router_auth_method, token=token)
                 self._router_client_key = key
             client = self._router_client
+            mac = self.device_mac_entry.get().strip()
+            if refresh_name and mac:
+                refresh_device_name(self.config_file, client, mac, self.on_device_name)
         except ValueError as exc:
             self.is_request_fetching = False
             self.root.after(0, lambda message=str(exc): self.sb.set_error(message))
